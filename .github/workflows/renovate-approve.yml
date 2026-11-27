@@ -52,10 +52,9 @@
 #         actions: write
 #         id-token: write
 #       uses: grafana/data-sources-ci-workflows/.github/workflows/renovate-approve.yml@main # zizmor: ignore[unpinned-uses]
-#       with:
-#         anthropic-federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-#         anthropic-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-#         anthropic-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+#
+# No `with:` is needed: the Anthropic identifiers default to the shared rule,
+# organisation and service account below.
 #
 # The schedule, the concurrency group and the permissions stay in the caller:
 # a called workflow cannot be scheduled, and its jobs can only narrow the
@@ -65,19 +64,25 @@ name: Renovate approve
 
 on:
   workflow_call:
-    # The Anthropic WIF identifiers are non-secret. Callers pass them from their
-    # repository's Actions variables (Settings -> Secrets and variables ->
-    # Actions -> Variables), as the example above does.
+    # The Anthropic WIF identifiers are non-secret: a token is only issued when
+    # the job's GitHub OIDC token matches the federation rule. One rule,
+    # organisation and service account serve every data source, so callers
+    # need no Actions variables. Override only to use a different rule or
+    # service account, and leave an input out rather than passing an empty
+    # value: an empty string replaces the default.
     inputs:
       anthropic-federation-rule-id:
         type: string
-        required: true
+        required: false
+        default: fdrl_01K5uhHuQkWk7YKBWWgX8K44
       anthropic-organization-id:
         type: string
-        required: true
+        required: false
+        default: 44210b8f-90d7-4121-8221-7bb85b5fbd58
       anthropic-service-account-id:
         type: string
-        required: true
+        required: false
+        default: svac_01TydhB62jwe1ztmzS8diMnf
 
 permissions: {}
 
@@ -259,7 +264,7 @@ jobs:
         with:
           # Workload identity federation: the workflow's GitHub OIDC token is
           # exchanged for a short-lived Anthropic token, no static API key.
-          # The identifiers are non-secret inputs from the caller.
+          # The identifiers are non-secret inputs, defaulting to the shared ones.
           # Never set ANTHROPIC_API_KEY on this job, it silently shadows WIF.
           anthropic_federation_rule_id: ${{ inputs.anthropic-federation-rule-id }}
           anthropic_organization_id: ${{ inputs.anthropic-organization-id }}
