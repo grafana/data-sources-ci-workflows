@@ -250,9 +250,10 @@ jobs:
             | .[] | select((.isActive | not) and .clientIp == $ip and (.createdAt | fromdateiso8601) >= $since) | .id')
           revoked=0
           for id in $ids; do
-            curl -fsS -o /dev/null -b "$jar" -H 'Content-Type: application/json' \
-              -d "{\"authTokenId\": $id}" "$GRAFANA_URL/api/user/revoke-auth-token"
-            revoked=$((revoked + 1))
+            if curl -fsS -o /dev/null -b "$jar" -H 'Content-Type: application/json' \
+              -d "{\"authTokenId\": $id}" "$GRAFANA_URL/api/user/revoke-auth-token"; then
+              revoked=$((revoked + 1))
+            fi
           done
           curl -fsS -o /dev/null -b "$jar" "$GRAFANA_URL/logout"
           echo "Logged out $revoked e2e session(s) from this run"
