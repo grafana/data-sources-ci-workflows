@@ -1,0 +1,190 @@
+# Description:
+# Reusable workflow that keeps a plugin's create-plugin scaffolding current. It
+# runs grafana/plugin-actions/create-plugin-update, which compares
+# `.config/.cprc.json` with the latest @grafana/create-plugin, runs
+# `create-plugin update` and opens a PR on the branch
+# `update-grafana-create-plugin-<version>`.
+#
+# Why: Renovate bumps @grafana/create-plugin but never runs its migrations, so
+# `.config/` drifts. Stale scaffolding broke lock file maintenance on
+# clickhouse-datasource (grafana/clickhouse-datasource#2459: d3-color 3.1.1
+# ships `.mjs`, which the 7.7.0 Jest config didn't transform). See
+# grafana/data-sources#2978.
+#
+# What this adds on top of calling the action directly:
+# - The Node version comes from the repository's `.nvmrc`. The action defaults
+#   to Node 22, and the per-repo copies pinned to v2.0.x run Node 20; both fail
+#   `npm ci` with EBADENGINE against our `engines.node >=24`.
+# - A run is skipped while an update PR is still open. The action re-uploads
+#   every changed file onto the existing branch, so a second run would stack a
+#   commit that overwrites any fix a human pushed to that PR. It also never
+#   closes the PR for an older version. To resume: merge the open PR, or close
+#   it AND delete its branch (the action reuses an existing branch of the same
+#   version and overwrites files on it), then run the workflow again or wait
+#   for the schedule. The next run opens a PR for the latest version.
+# - The token comes from an App, so the PR triggers CI (PRs opened with
+#   GITHUB_TOKEN don't).
+#
+# Scope: one plugin at the repository root, PR against the default branch. The
+# action's branch name carries no base or plugin identity, so it can't keep two
+# plugins or two bases apart.
+#
+# Identity, per caller repository:
+# - GATB: the token is minted by the GitHub App Token Broker, which keys on the
+#   top-level caller workflow. Each caller needs a GATB grant for its
+#   `.github/workflows/create-plugin-update.yml`,
+#   app `grafana-oss-big-tent`, pinned to `branch: main` and
+#   `event_name: [schedule, workflow_dispatch]`, with `contents: write`,
+#   `pull_requests: write` and `workflows: write`.
+# - Why grafana-oss-big-tent and not data-sources-bot: create-plugin migrations
+#   can edit `.github/workflows`, which needs `workflows: write`, and
+#   data-sources-bot doesn't have that permission. Override `github-app` to use
+#   another App.
+#
+# Trust: the token is only in the environment of the action's commit and PR
+# steps, not of `npm ci` or `create-plugin update`. Those still run downloaded
+# code in this job, before the token is used and with OIDC available, so the job
+# trusts the plugin's dependencies and @grafana/create-plugin as much as its CI
+# does. The action is pinned by SHA, but it calls
+# grafana/plugin-actions/package-manager-detect by tag.
+#
+# The update PR is App-authored, not a Renovate PR, so the Renovate gate never
+# approves it: a human reviews and merges it.
+#
+# Example caller, `.github/workflows/create-plugin-update.yml` in a plugin repository:
+#
+#   name: Create plugin update
+#   on:
+#     schedule:
+#       - cron: '17 6 * * 1'
+#     workflow_dispatch:
+#   permissions: {}
+#   concurrency:
+#     group: create-plugin-update
+#     cancel-in-progress: false
+#   jobs:
+#     create-plugin-update:
+#       permissions:
+#         contents: read
+#         id-token: write
+#         pull-requests: read
+#       uses: grafana/data-sources-ci-workflows/.github/workflows/create-plugin-update.yml@main # zizmor: ignore[unpinned-uses]
+#
+# The schedule, the concurrency group and the permissions stay in the caller: a
+# called workflow can't be scheduled, and its jobs can only narrow the
+# permissions the caller grants.
+
+name: Create plugin update
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version to run the update with. Leave it out to read it from `.nvmrc` at the repository root.
+        type: string
+        required: false
+        default: ""
+      github-app:
+        description: GitHub App (as named in Vault) to mint the token for. The caller's GATB grant must name the same App.
+        type: string
+        required: false
+        default: grafana-oss-big-tent
+
+permissions: {}
+
+jobs:
+  update:
+    name: Update create-plugin scaffolding
+    permissions:
+      contents: read
+      # Mint the App token through GATB.
+      id-token: write
+      # List open PRs for the open-update-PR check.
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # A schedule event carries no repository payload, so the default branch
+      # comes from the API.
+      - name: Preflight
+        id: preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          default_branch=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          echo "default-branch=$default_branch" >> "$GITHUB_OUTPUT"
+
+          if [ "$GITHUB_REF" != "refs/heads/$default_branch" ]; then
+            echo "::notice::Runs only on $default_branch, not $GITHUB_REF. Skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Every open PR, paginated. An API failure fails the job rather
+          # than reading as "no open PR". Only same-repository heads count, so a
+          # fork can't hold updates back by naming its branch like ours.
+          open_prs=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == env.GH_REPO and (.head.ref | startswith("update-grafana-create-plugin-"))) | .number')
+          open_pr=$(echo "$open_prs" | head -n 1)
+          if [ -n "$open_pr" ]; then
+            echo "::notice::Update PR #$open_pr is still open. Merge or close it first; this run changes nothing."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout .nvmrc
+        if: steps.preflight.outputs.skip == 'false' && inputs.node-version == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.preflight.outputs.default-branch }}
+          # Not the workspace root: the action does its own full checkout there,
+          # and must not inherit a sparse one.
+          path: nvmrc-source
+          persist-credentials: false
+          sparse-checkout: .nvmrc
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve Node.js version
+        id: node
+        if: steps.preflight.outputs.skip == 'false'
+        shell: bash
+        env:
+          NODE_VERSION_INPUT: ${{ inputs.node-version }}
+        run: |
+          set -euo pipefail
+          version="$NODE_VERSION_INPUT"
+          if [ -z "$version" ]; then
+            if [ ! -f nvmrc-source/.nvmrc ]; then
+              echo "::error::No node-version input and no .nvmrc at the repository root."
+              exit 1
+            fi
+            version=$(tr -d '[:space:]' < nvmrc-source/.nvmrc)
+          fi
+          # Leave an empty workspace for the action's own checkout.
+          rm -rf nvmrc-source
+          if ! [[ "$version" =~ ^v?[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "::error::Unsupported Node.js version '$version': use a number like 24 or 24.22.3."
+            exit 1
+          fi
+          echo "Node.js $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Generate App token
+        id: app-token
+        if: steps.preflight.outputs.skip == 'false'
+        uses: grafana/shared-workflows/actions/create-github-app-token@5bbb526b1728ca57fbe1750c4c27ab6ab06171c2 # create-github-app-token/v1.0
+        with:
+          github_app: ${{ inputs.github-app }}
+
+      - name: Run create-plugin update
+        if: steps.preflight.outputs.skip == 'false'
+        uses: grafana/plugin-actions/create-plugin-update@bdc3fc5420eca6f498629a8f5d1f43abf0b8ec26 # create-plugin-update/v2.1.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          base: ${{ steps.preflight.outputs.default-branch }}
+          node-version: ${{ steps.node.outputs.version }}
