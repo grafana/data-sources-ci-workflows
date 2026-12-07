@@ -33,13 +33,13 @@
 # - GATB: the token is minted by the GitHub App Token Broker, which keys on the
 #   top-level caller workflow. Each caller needs a GATB grant for its
 #   `.github/workflows/create-plugin-update.yml`,
-#   app `grafana-oss-big-tent`, pinned to `branch: main` and
+#   app `data-sources-bot`, pinned to `branch: main` and
 #   `event_name: [schedule, workflow_dispatch]`, with `contents: write`,
 #   `pull_requests: write` and `workflows: write`.
-# - Why grafana-oss-big-tent and not data-sources-bot: create-plugin migrations
-#   can edit `.github/workflows`, which needs `workflows: write`, and
-#   data-sources-bot doesn't have that permission. Override `github-app` to use
-#   another App.
+# - `workflows: write` is needed because create-plugin migrations can edit
+#   `.github/workflows`. data-sources-bot must have the `workflows` App
+#   permission for that (requested in grafana/data-sources#2980). Override
+#   `github-app` to use another App.
 #
 # Trust: the token is only in the environment of the action's commit and PR
 # steps, not of `npm ci` or `create-plugin update`. Those still run downloaded
@@ -88,7 +88,7 @@ on:
         description: GitHub App (as named in Vault) to mint the token for. The caller's GATB grant must name the same App.
         type: string
         required: false
-        default: grafana-oss-big-tent
+        default: data-sources-bot
 
 permissions: {}
 
