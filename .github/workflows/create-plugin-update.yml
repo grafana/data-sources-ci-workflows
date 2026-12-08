@@ -11,10 +11,11 @@
 # ships `.mjs`, which the 7.7.0 Jest config didn't transform). See
 # grafana/data-sources#2978.
 #
+# Node: the action (v3+) reads the version from the plugin's `.nvmrc`, or uses
+# 24 when there is none. Pass `node-version` to override it.
+#
 # What this adds on top of calling the action directly:
-# - The Node version comes from the repository's `.nvmrc`. The action defaults
-#   to Node 22, and the per-repo copies pinned to v2.0.x run Node 20; both fail
-#   `npm ci` with EBADENGINE against our `engines.node >=24`.
+# - Runs only on the default branch.
 # - A run is skipped while an update PR is still open. The action re-uploads
 #   every changed file onto the existing branch, so a second run would stack a
 #   commit that overwrites any fix a human pushed to that PR. It also never
@@ -37,9 +38,7 @@
 #   `event_name: [schedule, workflow_dispatch]`, with `contents: write`,
 #   `pull_requests: write` and `workflows: write`.
 # - `workflows: write` is needed because create-plugin migrations can edit
-#   `.github/workflows`. data-sources-bot must have the `workflows` App
-#   permission for that (requested in grafana/data-sources#2980). Override
-#   `github-app` to use another App.
+#   `.github/workflows`. Override `github-app` to use another App.
 #
 # Trust: the token is only in the environment of the action's commit and PR
 # steps, not of `npm ci` or `create-plugin update`. Those still run downloaded
@@ -80,7 +79,7 @@ on:
   workflow_call:
     inputs:
       node-version:
-        description: Node.js version to run the update with. Leave it out to read it from `.nvmrc` at the repository root.
+        description: Node.js version to run the update with. Leave it out to use the plugin's `.nvmrc` (or 24 when there is none).
         type: string
         required: false
         default: ""
@@ -137,43 +136,6 @@ jobs:
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout .nvmrc
-        if: steps.preflight.outputs.skip == 'false' && inputs.node-version == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.preflight.outputs.default-branch }}
-          # Not the workspace root: the action does its own full checkout there,
-          # and must not inherit a sparse one.
-          path: nvmrc-source
-          persist-credentials: false
-          sparse-checkout: .nvmrc
-          sparse-checkout-cone-mode: false
-
-      - name: Resolve Node.js version
-        id: node
-        if: steps.preflight.outputs.skip == 'false'
-        shell: bash
-        env:
-          NODE_VERSION_INPUT: ${{ inputs.node-version }}
-        run: |
-          set -euo pipefail
-          version="$NODE_VERSION_INPUT"
-          if [ -z "$version" ]; then
-            if [ ! -f nvmrc-source/.nvmrc ]; then
-              echo "::error::No node-version input and no .nvmrc at the repository root."
-              exit 1
-            fi
-            version=$(tr -d '[:space:]' < nvmrc-source/.nvmrc)
-          fi
-          # Leave an empty workspace for the action's own checkout.
-          rm -rf nvmrc-source
-          if ! [[ "$version" =~ ^v?[0-9]+(\.[0-9]+){0,2}$ ]]; then
-            echo "::error::Unsupported Node.js version '$version': use a number like 24 or 24.22.3."
-            exit 1
-          fi
-          echo "Node.js $version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - name: Generate App token
         id: app-token
         if: steps.preflight.outputs.skip == 'false'
@@ -183,8 +145,8 @@ jobs:
 
       - name: Run create-plugin update
         if: steps.preflight.outputs.skip == 'false'
-        uses: grafana/plugin-actions/create-plugin-update@bdc3fc5420eca6f498629a8f5d1f43abf0b8ec26 # create-plugin-update/v2.1.1
+        uses: grafana/plugin-actions/create-plugin-update@58ed8758fdb0985cbfd1720a9c193031798bb340 # create-plugin-update/v3.0.0
         with:
           token: ${{ steps.app-token.outputs.token }}
           base: ${{ steps.preflight.outputs.default-branch }}
-          node-version: ${{ steps.node.outputs.version }}
+          node-version: ${{ inputs.node-version }}
