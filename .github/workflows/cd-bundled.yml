@@ -51,6 +51,14 @@ on:
         type: string
         required: false
         default: .
+      go-private-git-auth:
+        description: >-
+          Whether ci.yml authenticates Go commands to private GitHub repositories ('true'/'false'),
+          for plugins whose backend depends on private Go modules. Needs the
+          go-private-dependencies permission set granted to the caller in GATB.
+        type: string
+        required: false
+        default: 'false'
       gar-repository:
         description: >-
           GAR repository to push to, for example docker-clickhouse-datasource-prod. Left empty, it
@@ -146,7 +154,7 @@ jobs:
   build:
     name: Build and sign
     if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(main): release') }}"
-    uses: grafana/plugin-ci-workflows/.github/workflows/ci.yml@ci-cd-workflows/v12.1.1
+    uses: grafana/plugin-ci-workflows/.github/workflows/ci.yml@ci-cd-workflows/v13.0.2
     permissions:
       contents: read
       id-token: write
@@ -154,6 +162,7 @@ jobs:
       branch: ${{ inputs.ref || github.sha }}
       plugin-directory: ${{ inputs.plugin-directory }}
       golangci-lint-version: ${{ inputs.golangci-lint-version }}
+      go-private-git-auth: ${{ inputs.go-private-git-auth == 'true' }}
       # This job signs a release build, so it follows cd.yml's rule and never restores or saves
       # caches. cd.yml hardcodes these to false since ci-cd-workflows v12; calling ci.yml directly
       # leaves them at their default of true.
