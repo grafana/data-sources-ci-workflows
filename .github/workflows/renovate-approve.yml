@@ -11,7 +11,11 @@
 # The tier labels come from the `data-sources/renovate-gate` preset in
 # grafana/grafana-renovate-config. Only call this from a repository whose
 # ruleset requires an approval plus real required status checks; without those,
-# minor and major updates would merge on green CI alone.
+# minor and major updates would merge on green CI alone. The caller's rules must
+# also dismiss stale approvals on push: collect skips any PR the bot already
+# approved, so a kept approval would cover commits the gate never saw. Grafana's
+# enterprise-wide "Required PRs - grafana labs org" ruleset does this on every
+# default branch today.
 #
 # This is the ClickHouse pilot's renovate-approve.yml
 # (grafana/clickhouse-datasource#2165) moved here with only the Anthropic
@@ -28,8 +32,10 @@
 # - Anthropic WIF: the OIDC token's job_workflow_ref names THIS workflow, so one
 #   federation rule matching
 #   `grafana/data-sources-ci-workflows/.github/workflows/renovate-approve.yml@refs/heads/main`
-#   covers every caller that pins `@main`. The rule should also restrict the
-#   `repository` claim to the enrolled repositories.
+#   covers every caller that pins `@main`. Like the GATB grant, the rule must
+#   also bind `ref` and `workflow_ref` to `refs/heads/main` and `event_name` to
+#   `schedule` or `workflow_dispatch`, and restrict `repository` to the enrolled
+#   repositories. Otherwise a dispatch from any caller branch gets a token.
 #
 # Example caller, `.github/workflows/renovate-approve.yml` in a plugin repository:
 #
@@ -118,11 +124,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t candidates < <(
+          # Captured first, not read through process substitution, so set -e
+          # sees a gh failure instead of sweeping an empty list.
+          candidates_out=$(
             gh pr list --author 'app/renovate-sh-app' --state open --limit 100 \
               --json number,headRefName \
               --jq '.[] | select(.headRefName | startswith("renovate/")) | .number'
           )
+          mapfile -t candidates <<<"$candidates_out"
 
           selected='[]'
           for pr in "${candidates[@]:-}"; do
@@ -134,11 +143,11 @@ jobs:
             # Never overrule a person, and never judge the same commit twice:
             # either an approval that survived, or a needs-human comment
             # carrying this exact commit. A rebase moves the SHA and reopens
-            # the decision.
+            # the decision, and so does deleting the comment.
             skip=$(jq -r --arg sha "$sha" '
               if   ([.latestReviews[] | select(.state == "CHANGES_REQUESTED")] | length) > 0 then "a human requested changes"
               elif ([.latestReviews[] | select(.state == "APPROVED" and (.author.login == "data-sources-bot"))] | length) > 0 then "already approved"
-              elif ([.comments[] | select((.author.login == "data-sources-bot") and (.body | contains("renovate-approve: judged " + $sha)))] | length) > 0 then "already judged this commit"
+              elif ([.comments[] | select((.author.login == "data-sources-bot") and (.body | contains("Judged at commit " + $sha)))] | length) > 0 then "already judged this commit"
               else "" end' <<<"$pr_data")
             if [ -n "$skip" ]; then
               echo "PR #$pr: skipping, $skip"
@@ -149,12 +158,19 @@ jobs:
             # "Renovate approve" is excluded because a stale check run left on a
             # PR by the previous pull_request-triggered version would otherwise
             # block it forever.
-            checks_json=$(gh pr checks "$pr" --json name,bucket 2>/dev/null || echo 'null')
-            if [ "$checks_json" = "null" ]; then
-              checks='["pending"]'
-            else
-              checks=$(jq -c '[.[] | select(.name != "Renovate approve") | .bucket] | unique' <<<"$checks_json")
+            # With --json, gh exits 0 whatever the checks' state (pending and
+            # failing show up as buckets), so an error is a real one, apart from
+            # a PR with no checks yet. Anything else is usually the caller
+            # missing `statuses: read`; say so rather than wait forever.
+            if ! checks_json=$(gh pr checks "$pr" --json name,bucket 2>checks_err); then
+              if grep -q 'no checks reported' checks_err; then
+                echo "PR #$pr: skipping, no checks reported yet"
+              else
+                echo "::error::PR #$pr: gh pr checks failed: $(tr '\n' ' ' <checks_err)"
+              fi
+              continue
             fi
+            checks=$(jq -c '[.[] | select(.name != "Renovate approve") | .bucket] | unique' <<<"$checks_json")
 
             if jq -e 'length == 0' >/dev/null <<<"$checks"; then
               echo "PR #$pr: skipping, no checks reported yet"
@@ -179,6 +195,12 @@ jobs:
               # nothing cancelled to rerun, so count what was actually rerun.
               runs=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$sha&per_page=100" \
                 --jq '[.workflow_runs[] | {id, status, conclusion, run_attempt}]')
+              # A rerun still queued or running leaves the old cancelled check
+              # showing; wait for it rather than calling the PR stuck.
+              if jq -e 'any(.[]; .status != "completed")' >/dev/null <<<"$runs"; then
+                echo "PR #$pr: skipping, runs for $sha are still in progress"
+                continue
+              fi
               rerun_ids=$(jq -r --argjson max "$MAX_ATTEMPTS" \
                 '.[] | select(.status == "completed" and .conclusion == "cancelled" and .run_attempt < $max) | .id' \
                 <<<"$runs")
@@ -204,11 +226,11 @@ jobs:
             # claude-gate wins when renovate applied both tier labels.
             labels=$(jq -c '[.labels[].name]' <<<"$pr_data")
             if jq -e 'index("claude-gate")' >/dev/null <<<"$labels"; then
-              failed=$(jq -r --arg sha "$sha" '[.comments[] | select(.author.login == "data-sources-bot" and (.body | contains("renovate-approve: attempt-failed " + $sha)))] | length' <<<"$pr_data")
+              failed=$(jq -r --arg sha "$sha" '[.comments[] | select(.author.login == "data-sources-bot" and (.body | contains("Attempt failed at commit " + $sha)))] | length' <<<"$pr_data")
               if [ "$failed" -ge "$MAX_VERDICT_FAILURES" ]; then
                 echo "PR #$pr: blocked at $sha, the gate failed $failed times"
                 selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" \
-                  '. + [{number: $pr, sha: $sha, mode: "blocked", reason: "the Claude gate failed to produce a verdict for this commit several times in a row (turn limit, output format, or federation error). Check the Renovate approve workflow runs."}]' <<<"$selected")
+                  '. + [{number: $pr, sha: $sha, mode: "blocked", reason: "the Claude gate failed to produce a verdict for this commit several times in a row (turn limit, output format, or federation error). Check the Renovate approve workflow runs. To retry, delete this comment and the failed-attempt comments."}]' <<<"$selected")
                 continue
               fi
             fi
@@ -248,13 +270,16 @@ jobs:
       id-token: write
     runs-on: ubuntu-arm64-small
     steps:
-      # The caller's default branch, not the PR head: Claude reads the
-      # repository's own code to judge how the updated package is used, and
-      # gets the diff itself through `gh pr diff`.
+      # The caller's default branch, not the PR head or the dispatched branch:
+      # Claude reads the repository's own code to judge how the updated package
+      # is used, and claude-code-action loads `.claude/` config and hooks from
+      # the checkout, so it must never be branch-controlled. Claude gets the
+      # diff itself through `gh pr diff`.
       - name: Checkout
         if: matrix.pr.mode == 'gated'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Claude review
@@ -360,11 +385,11 @@ jobs:
             -f commit_id="$HEAD_SHA" -f event=APPROVE \
             -f body="Automated approval: patch, pin, digest or lock file maintenance update with all CI checks green."
 
-      # renovate/artifacts failed, so renovate could not produce a valid lock
-      # file and no amount of waiting turns this PR green. Mark it the way a
-      # needs-human verdict does, so one filter finds everything waiting on a
-      # person. The comment carries the commit, so the next sweep reads it as
-      # judged instead of repeating this every hour.
+      # renovate/artifacts failed, CI is stuck, or the gate gave up, so no
+      # amount of waiting decides this PR. Mark it the way a needs-human verdict
+      # does, so one filter finds everything waiting on a person. The comment
+      # names the commit, so the next sweep reads it as judged instead of
+      # repeating this every hour; deleting it has the gate look again.
       - name: Flag update that cannot be decided
         if: matrix.pr.mode == 'blocked'
         env:
@@ -374,7 +399,7 @@ jobs:
           REASON: ${{ matrix.pr.reason }}
         run: |
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --body "$(printf 'Needs human review: %s\n\n<!-- renovate-approve: judged %s -->' "$REASON" "$HEAD_SHA")"
+            --body "$(printf 'Needs human review: %s\n\nJudged at commit %s. Delete this comment to have the gate look again.' "$REASON" "$HEAD_SHA")"
           # Best-effort, as in the verdict step: a label failure must not fail
           # the job, the comment above is what marks the commit as judged.
           gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label needs-manual-review ||
@@ -440,7 +465,7 @@ jobs:
             "VERDICT: needs-human"|"VERDICT: needs-human "*)
               body="${verdict#VERDICT: needs-human}"
               gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-                --body "$(printf 'Needs human review: %s\n\n<!-- renovate-approve: judged %s -->' "${body# }" "$HEAD_SHA")"
+                --body "$(printf 'Needs human review: %s\n\nJudged at commit %s. Delete this comment to have the gate look again.' "${body# }" "$HEAD_SHA")"
               # Label for filtering (e.g. org-wide `gh search prs --label needs-manual-review`).
               # Best-effort: a label failure must not fail the gate, the comment
               # above is what marks the commit as judged.
@@ -471,4 +496,4 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --body "$(printf 'The renovate gate failed to produce a verdict for this commit (%s). It will retry on the next sweep and flag the PR for a human after repeated failures.\n\n<!-- renovate-approve: attempt-failed %s -->' "$RUN_URL" "$HEAD_SHA")"
+            --body "$(printf 'The renovate gate failed to produce a verdict for this commit (%s). It will retry on the next sweep and flag the PR for a human after repeated failures.\n\nAttempt failed at commit %s.' "$RUN_URL" "$HEAD_SHA")"
