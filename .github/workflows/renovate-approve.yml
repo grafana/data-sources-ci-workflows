@@ -17,11 +17,13 @@
 # enterprise-wide "Required PRs - grafana labs org" ruleset does this on every
 # default branch today.
 #
-# This is the ClickHouse pilot's renovate-approve.yml
-# (grafana/clickhouse-datasource#2165) moved here with only the Anthropic
-# identifiers turned into inputs, so it stays easy to diff against the plugins
-# platform reference (grafana/data-sources#2599). Tracked in
-# grafana/data-sources#2600.
+# Started as the ClickHouse pilot's renovate-approve.yml
+# (grafana/clickhouse-datasource#2165), itself based on the plugins platform
+# reference (grafana/data-sources#2599). Since the move it has diverged: the
+# Anthropic identifiers are inputs, it runs on self-hosted runners, Claude's
+# checkout pins the default branch, markers are visible text, failing CI is
+# flagged, and comments carry the Claude cost. Diff against those with that in
+# mind. Tracked in grafana/data-sources#2600.
 #
 # Identity, per caller repository:
 # - GATB: the bot token is minted by the GitHub App Token Broker, which keys on
@@ -188,11 +190,27 @@ jobs:
               continue
             fi
 
+            # Failing CI won't fix itself, so tell a human once per commit. This
+            # is not a judged mark: when a rerun turns the commit green, the PR
+            # is decided as usual. Checked before cancellations, because a
+            # fail-fast matrix cancels its other legs: that run concluded
+            # `failure`, so there is nothing cancelled to rerun, and treating it
+            # as stuck would mark the commit judged.
+            if jq -e 'any(.[]; . == "fail")' >/dev/null <<<"$checks"; then
+              if jq -e --arg sha "$sha" 'any(.comments[]; .author.login == "data-sources-bot" and (.body | contains("CI failed at commit " + $sha)))' >/dev/null <<<"$pr_data"; then
+                echo "PR #$pr: skipping, CI failing at $sha and already flagged"
+              else
+                echo "PR #$pr: flagging, CI failing at $sha"
+                selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" \
+                  '. + [{number: $pr, sha: $sha, mode: "blocked", marker: "CI failed", reason: "CI is failing on this update. Rerun the failed checks if it looks flaky; the gate decides the PR as usual once they pass."}]' <<<"$selected")
+              fi
+              continue
+            fi
+
             if jq -e 'any(.[]; . == "cancel")' >/dev/null <<<"$checks"; then
               # An eviction cancels a check and nothing re-runs it on its own,
-              # so nudge it here and pick the PR up on a later sweep. A run that
-              # concluded `failure` with fail-fast cancelling its other legs has
-              # nothing cancelled to rerun, so count what was actually rerun.
+              # so nudge it here and pick the PR up on a later sweep. Only runs
+              # that concluded `cancelled` can be rerun, so count those.
               runs=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$sha&per_page=100" \
                 --jq '[.workflow_runs[] | {id, status, conclusion, run_attempt}]')
               # A rerun still queued or running leaves the old cancelled check
@@ -214,20 +232,6 @@ jobs:
                 echo "PR #$pr: blocked at $sha, checks were cancelled and no rerun is possible"
                 selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" \
                   '. + [{number: $pr, sha: $sha, mode: "blocked", reason: "some checks were cancelled and cannot be rerun automatically (no cancelled run left under the attempt limit), so CI is stuck."}]' <<<"$selected")
-              fi
-              continue
-            fi
-
-            # Failing CI won't fix itself, so tell a human once per commit. This
-            # is not a judged mark: when a rerun turns the commit green, the PR
-            # is decided as usual.
-            if jq -e 'any(.[]; . == "fail")' >/dev/null <<<"$checks"; then
-              if jq -e --arg sha "$sha" 'any(.comments[]; .author.login == "data-sources-bot" and (.body | contains("CI failed at commit " + $sha)))' >/dev/null <<<"$pr_data"; then
-                echo "PR #$pr: skipping, CI failing at $sha and already flagged"
-              else
-                echo "PR #$pr: flagging, CI failing at $sha"
-                selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" \
-                  '. + [{number: $pr, sha: $sha, mode: "blocked", marker: "CI failed", reason: "CI is failing on this update. Rerun the failed checks if it looks flaky; the gate decides the PR as usual once they pass."}]' <<<"$selected")
               fi
               continue
             fi
@@ -315,7 +319,7 @@ jobs:
       - name: Claude review
         id: claude
         if: matrix.pr.mode == 'gated'
-        uses: anthropics/claude-code-action@4d75e5f390ee76b2e09c1980ecc99ff3a2e088c8 # v1.0.275
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           # Workload identity federation: the workflow's GitHub OIDC token is
           # exchanged for a short-lived Anthropic token, no static API key.
