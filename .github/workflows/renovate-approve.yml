@@ -278,7 +278,7 @@ jobs:
           echo "prs=$selected" >> "$GITHUB_OUTPUT"
 
   decide:
-    name: Decide PR #${{ matrix.pr.number }}
+    name: "Decide PR #${{ matrix.pr.number }}"
     needs: collect
     if: needs.collect.outputs.prs != '[]'
     strategy:
