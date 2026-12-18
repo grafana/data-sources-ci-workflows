@@ -2,10 +2,11 @@
 # Reusable CI/CD pipeline for a Grafana datasource plugin. Plugin repos call this
 # from a thin `push.yml` caller.
 #
-# On pull requests it runs CI. On pushes to main it runs release-please and, when a
-# release is cut, publishes that tag to the prod catalog. It exposes release_created
-# and tag_name as outputs so the caller publishes normal main builds to the dev
-# catalog itself: dev-publish is NOT routed through here, because
+# On pull requests it runs CI and the semgrep rules in `semgrep/`. On pushes to main
+# it runs release-please and, when a release is cut, publishes that tag to the prod
+# catalog. It exposes release_created and tag_name as outputs so the caller
+# publishes normal main builds to the dev catalog itself: dev-publish is NOT routed
+# through here, because
 # caller -> this workflow -> cd-dev.yml -> cd.yml -> ci.yml is five levels, one over
 # GitHub's 4-level reusable-workflow nesting cap.
 #
@@ -56,6 +57,43 @@ jobs:
       golangci-lint-version: ${{ inputs.golangci-lint-version }}
       # Ensure PR builds produce unique plugin versions.
       plugin-version-suffix: ${{ github.event.pull_request.head.sha }}
+
+  semgrep:
+    name: Semgrep
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    container:
+      image: semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+    env:
+      SEMGREP_SEND_METRICS: "off"
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+
+      # The rules load from main whatever ref the caller pins.
+      - name: Check out the rules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: grafana/data-sources-ci-workflows
+          ref: main
+          path: ci-workflows
+          persist-credentials: false
+
+      - name: Run the rules
+        working-directory: plugin
+        shell: bash
+        run: |
+          if ! compgen -G '../ci-workflows/semgrep/*.yaml' > /dev/null; then
+            echo "No semgrep rules to run"
+            exit 0
+          fi
+          semgrep scan --error --config ../ci-workflows/semgrep .
 
   release-please:
     name: Run release-please
