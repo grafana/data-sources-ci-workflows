@@ -86,10 +86,10 @@ jobs:
           manifest-file: .release-please-manifest.json
           target-branch: main
 
-  # When release-please cuts a release, publish that tag to the prod catalog. cd.yml tolerates the
-  # pre-existing tag and attaches the plugin zips to the release that release-please created. Docs
-  # and the GitHub release are disabled here: docs publish from the plugin's `publish.yml` on the
-  # release event, and release-please already created the GitHub release.
+  # When release-please cuts a release, publish that tag to the prod catalog. Docs and the GitHub
+  # release are disabled here: docs publish from the plugin's `publish.yml` on the release event,
+  # and release-please already created the GitHub release. Disabling the GitHub release also skips
+  # cd.yml's zip upload, so `upload-release-assets` attaches the zips instead.
   #
   # Scope: cd.yml's default, `universal`. There is deliberately no scope override.
   # `scopes` has no on-prem-only value — it is `universal`, `grafana_cloud`, or a named set of orgs
@@ -123,3 +123,29 @@ jobs:
       run-playwright: false
       github-draft-release: false
       trufflehog-exclude-detectors: ${{ inputs.trufflehog-exclude-detectors }}
+
+  # Attach the signed plugin zips that publish-prod built to the release release-please created.
+  # The dist-artifacts artifact is uploaded by cd.yml's nested ci.yml, so it belongs to this run.
+  upload-release-assets:
+    name: Upload release assets
+    if: github.ref == 'refs/heads/main' && needs.release-please.outputs.release_created == 'true'
+    needs:
+      - release-please
+      - publish-prod
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-artifacts
+          path: dist-artifacts
+
+      - name: Upload assets to the GitHub release
+        run: gh release upload "${TAG_NAME}" dist-artifacts/*.zip dist-artifacts/*.zip.sha1 --clobber
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
