@@ -8,6 +8,10 @@
 #   Claude first. Claude either approves, or the PR gets a `needs-manual-review`
 #   label and a comment for a human.
 #
+# The tier labels count only if Renovate set them. If any other account ever
+# added or removed `automerge-direct`, `claude-gate` or `major-needs-human` on a
+# PR, the PR goes to a human instead (grafana/security-appsec#845).
+#
 # The tier labels come from the `data-sources/renovate-gate` preset in
 # grafana/grafana-renovate-config. Only call this from a repository whose
 # ruleset requires an approval plus real required status checks; without those,
@@ -123,6 +127,40 @@ jobs:
           # the same commit, so a stuck gate stops burning a Claude session
           # every sweep and a human is told.
           MAX_VERDICT_FAILURES: 3
+          # The user id of renovate-sh-app[bot], the account GitHub App
+          # renovate-sh-app (app id 1541989) acts as. Label events name this
+          # account, not the app; unlike a login, the id can't be renamed.
+          RENOVATE_BOT_ID: 219655108
+          # Every label added to or removed from the PR, with who did it.
+          LABEL_EVENTS_QUERY: |
+            query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  timelineItems(first: 100, after: $endCursor, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      __typename
+                      ... on LabeledEvent { label { name } actor { __typename login ... on Bot { databaseId } } }
+                      ... on UnlabeledEvent { label { name } actor { __typename login ... on Bot { databaseId } } }
+                    }
+                  }
+                }
+              }
+            }
+          # Reads the slurped pages of LABEL_EVENTS_QUERY and prints the tier
+          # label changes not made by Renovate's bot, empty if there are none.
+          # Errors out unless every page carries an events list, so a partial or
+          # malformed answer is never read as a clean history. A deleted
+          # account shows as a null actor and counts as not Renovate.
+          TIER_CHANGES_JQ: |
+            if length > 0 and all(.[]; .data.repository.pullRequest.timelineItems.nodes | type == "array")
+            then
+              [ .[].data.repository.pullRequest.timelineItems.nodes[]
+                | select(.label.name | IN("automerge-direct", "claude-gate", "major-needs-human"))
+                | select(.actor.__typename != "Bot" or .actor.databaseId != $renovate)
+                | "\(.actor.login // "a deleted account") \(if .__typename == "LabeledEvent" then "added" else "removed" end) \(.label.name)"
+              ] | unique | join(", ")
+            else error("no label events list in the answer") end
         run: |
           set -euo pipefail
 
@@ -238,6 +276,41 @@ jobs:
 
             if jq -e 'any(.[]; . != "pass" and . != "skipping")' >/dev/null <<<"$checks"; then
               echo "PR #$pr: skipping, checks are $(jq -c . <<<"$checks")"
+              continue
+            fi
+
+            # The tier labels below decide how much review a PR gets, and anyone
+            # with triage access can add or remove a label. So they count only
+            # if Renovate set them: if any other account ever added or removed
+            # one, a person decides the PR. The history can't be undone, so
+            # this holds for every later commit too. It is read after pr_data,
+            # so every change behind the labels used below is in it. A change
+            # after this read only affects the next sweep, which sees it. Fails
+            # closed: if the
+            # history can't be read, the PR goes to a person this sweep, and a
+            # later sweep that reads it clean decides it as usual.
+            if ! label_events=$(gh api graphql --paginate \
+                  -f owner="${GH_REPO%%/*}" -f name="${GH_REPO#*/}" -F number="$pr" \
+                  -f query="$LABEL_EVENTS_QUERY") ||
+               ! tier_changes=$(jq -sr --argjson renovate "$RENOVATE_BOT_ID" "$TIER_CHANGES_JQ" <<<"$label_events"); then
+              echo "::warning::PR #$pr: could not read the label history"
+              if jq -e --arg sha "$sha" 'any(.comments[]; .author.login == "data-sources-bot" and (.body | contains("Label history unreadable at commit " + $sha)))' >/dev/null <<<"$pr_data"; then
+                echo "PR #$pr: skipping, label history unreadable at $sha and already flagged"
+              else
+                echo "PR #$pr: flagging, label history unreadable at $sha"
+                selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" \
+                  '. + [{number: $pr, sha: $sha, mode: "blocked", marker: "Label history unreadable", reason: "the gate could not read the label history of this PR, so it cannot confirm that Renovate set the tier labels. A later sweep that reads it decides the PR as usual."}]' <<<"$selected")
+              fi
+              continue
+            fi
+            if [ -n "$tier_changes" ]; then
+              if jq -e --arg sha "$sha" 'any(.comments[]; .author.login == "data-sources-bot" and (.body | contains("Tier labels changed at commit " + $sha)))' >/dev/null <<<"$pr_data"; then
+                echo "PR #$pr: skipping, tier labels changed by someone other than Renovate, already flagged at $sha"
+              else
+                echo "PR #$pr: flagging, tier labels changed by someone other than Renovate: $tier_changes"
+                selected=$(jq -c --argjson pr "$pr" --arg sha "$sha" --arg changes "$tier_changes" \
+                  '. + [{number: $pr, sha: $sha, mode: "blocked", marker: "Tier labels changed", reason: ("a tier label (automerge-direct, claude-gate or major-needs-human) on this PR was changed by an account other than Renovate (" + $changes + "). The gate only acts on tier labels Renovate set, so it will not approve this PR on any commit. A person must review and decide it.")}]' <<<"$selected")
+              fi
               continue
             fi
 
@@ -458,12 +531,12 @@ jobs:
           # Drop a failing-CI label left from before a rerun went green.
           gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label needs-manual-review 2>/dev/null || true
 
-      # CI is failing or stuck, or the gate gave up, so no amount of waiting
-      # decides this PR. Mark it the way a needs-human verdict does, so one
-      # filter finds everything waiting on a person. The comment names the
-      # commit, so the next sweep doesn't repeat it every hour. A "Judged"
-      # comment stops the gate until a new commit or someone deletes it; a "CI
-      # failed" one only stops the repeat comment.
+      # CI is failing or stuck, the gate gave up, or the tier labels can't be
+      # trusted, so no amount of waiting decides this PR. Mark it the way a
+      # needs-human verdict does, so one filter finds everything waiting on a
+      # person. The comment names the commit, so the next sweep doesn't repeat
+      # it every hour. A "Judged" comment stops the gate until a new commit or
+      # someone deletes it; any other marker only stops the repeat comment.
       - name: Flag update that cannot be decided
         if: matrix.pr.mode == 'blocked'
         env:
